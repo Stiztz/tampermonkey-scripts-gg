@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DibuPoly
 // @namespace    DibuVerse
-// @version      0.11.0
+// @version      0.12.0
 // @description  Polymarket scraper
 // @author       Dibujito
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=polymarket.com
@@ -12,6 +12,7 @@
 // @connect      gamma-api.polymarket.com
 // @grant        unsafeWindow
 // @grant        GM_getResourceURL
+// @grant        GM_registerMenuCommand
 // @resource     map_cs2_ancient    https://liquipedia.net/commons/images/thumb/f/fc/CS2_de_ancient.png/534px-CS2_de_ancient.png
 // @resource     map_cs2_anubis     https://liquipedia.net/commons/images/thumb/2/28/CS2_de_anubis.png/534px-CS2_de_anubis.png
 // @resource     map_cs2_cache      https://liquipedia.net/commons/images/thumb/b/b6/CS2_de_cache.png/534px-CS2_de_cache.png
@@ -279,6 +280,78 @@
   // the series straight back to the old one: old veto, old score (9 Nov).
   function acceptSeries(sid) { if (!sid) return false; if (S.seriesId) return sid === S.seriesId; return sid !== S.prevSeriesId; }
 
+  // ---------------------------------------------------------------- GRID series by hand (0.12.0)
+  // Some events have no GRID series linked on Polymarket (gamma's eventMetadata.gridSeriesId
+  // is empty), so neither the real-time score nor the widgets start. GRID may still have the
+  // match: its series id (the Dibu Scraper and Dibu Poly show it from betboom, or another
+  // Polymarket event of the same match has it) can be given here, and everything keyed by the
+  // series id runs with it: series-state polling, the GRID sockets, the widget frames and the
+  // veto. Kept per event for 14 days, in this site's storage. A series chosen by hand wins over
+  // the event's own. Ways in, none of them in the HUD: Tampermonkey menu (DibuPoly > Set GRID
+  // series id…), Ctrl+Shift+G, or __pmR6.setSeries('3019853') in the console.
+  const MANUAL_KEY = 'pm_sid_manual', MANUAL_TTL = 14 * 86400e3;
+  function manualAll() {
+    let all = {}; try { all = JSON.parse(localStorage.getItem(MANUAL_KEY) || '{}') || {}; } catch { all = {}; }
+    let changed = false;
+    for (const k of Object.keys(all)) if (!all[k] || now() - (all[k].at || 0) > MANUAL_TTL) { delete all[k]; changed = true; }
+    if (changed) { try { localStorage.setItem(MANUAL_KEY, JSON.stringify(all)); } catch {} }
+    return all;
+  }
+  const saveManual = (all) => { try { localStorage.setItem(MANUAL_KEY, JSON.stringify(all)); } catch {} };
+  const manualFor = (slug) => { const m = slug ? manualAll()[slug] : null; return m && /^\d{4,}$/.test(String(m.sid)) ? String(m.sid) : null; };
+  // Takes down what belongs to the series in use, so another one starts clean (as a switch
+  // of event does, but the event and its markets stay).
+  function dropSeries() {
+    try { if (S.gridOwn) Object.values(S.gridOwn).forEach(ws => ws.close()); } catch {}
+    S.gridOwn = null; S.gridStatus = 'idle'; S.gridLastMsg = 0; S.gridFirstMsg = 0; S.gridRetryT = 0; S.sockState = {};
+    S.prevSeriesId = S.seriesId || S.prevSeriesId || null;
+    Object.keys(auto).forEach(k => { try { auto[k].el.remove(); } catch {} delete auto[k]; });
+    S.seriesId = null; S.live = null; S.liveT = 0; S.pageLogSeen = 0; S.declaredDelay = null; S.boardDelay = null;
+    S.scoreboard = null; S.teamsBoard = null; S.colors = {}; S.log = []; S.veto = []; S.clock = null; S.delayedRound = null; S.delaySamples = [];
+    clearInterval(S.pollTimer); S.pollTimer = null;
+  }
+  // "3019853", an address with seriesId= / match_id= (betboom's GRID link, a GRID widget), or a
+  // Polymarket event link (its gridSeriesId is looked up). The id, or an Error saying why not.
+  async function seriesFromText(text) {
+    const t = String(text || '').trim();
+    if (/^\d{4,}$/.test(t)) return t;
+    const inUrl = /[?&](?:seriesId|match_id|series_id)=(\d{4,})/.exec(t) || /\/live\/(\d{4,})/.exec(t);
+    if (inUrl) return inUrl[1];
+    const slug = (/polymarket\.com\/(?:[a-z]{2}\/)?(?:event|esports|sports)\/(?:[^?#]*\/)?([^/?#]+)/i.exec(t) || [])[1];
+    if (!slug) throw new Error('paste a GRID series id (digits), or a Polymarket event link');
+    const r = await nativeFetch(`https://gamma-api.polymarket.com/events?slug=${encodeURIComponent(slug)}`); const arr = await r.json();
+    const ev = Array.isArray(arr) ? arr[0] : arr; const sid = ev && ev.eventMetadata && ev.eventMetadata.gridSeriesId;
+    if (!sid) throw new Error('that Polymarket event has no GRID series either');
+    return String(sid);
+  }
+  async function setManualSeries(text) {
+    const slug = S.slug || slugFromUrl(); if (!slug) { alert('DibuPoly: open a Polymarket event first.'); return false; }
+    if (!String(text || '').trim()) return clearManualSeries();
+    let sid; try { sid = await seriesFromText(text); } catch (e) { alert(`DibuPoly: ${e.message}`); return false; }
+    const all = manualAll(); all[slug] = { sid, at: now() }; saveManual(all);
+    if (S.seriesId !== sid) { dropSeries(); S.prevSeriesId = null; setSeries(sid); }
+    pushLive(`GRID series ${sid} set by you for this event (kept 14 days) — real-time score, widgets and veto follow it`, 'info'); render();
+    return true;
+  }
+  function clearManualSeries() {
+    const slug = S.slug || slugFromUrl(); const all = manualAll(); const had = !!(slug && all[slug]);
+    if (slug) { delete all[slug]; saveManual(all); }
+    if (!had) return false;
+    const own = S.gamma && S.gamma.gridSeriesId ? String(S.gamma.gridSeriesId) : null;
+    dropSeries(); S.prevSeriesId = null; if (own) setSeries(own);
+    pushLive(own ? `your GRID series removed — back to the event's own (${own})` : 'your GRID series removed — this event links none', 'info'); render();
+    return true;
+  }
+  function askSeries() {
+    const cur = manualFor(S.slug || slugFromUrl());
+    const own = S.gamma && S.gamma.gridSeriesId ? `Polymarket's own: ${S.gamma.gridSeriesId}` : 'Polymarket links none';
+    const v = prompt(`GRID series id for this event (${own}).\nDigits, an address with match_id= / seriesId=, or a Polymarket event link.\nLeave it empty to remove yours.`, cur || '');
+    if (v === null) return;
+    setManualSeries(v);
+  }
+  try { GM_registerMenuCommand('Set GRID series id for this event…', askSeries); GM_registerMenuCommand('Remove my GRID series id for this event', clearManualSeries); } catch {}
+  window.addEventListener('keydown', (e) => { if (e.ctrlKey && e.shiftKey && e.code === 'KeyG') { e.preventDefault(); askSeries(); } }, true);
+
   // ---------------------------------------------------------------- Polymarket markets (gamma + CLOB)
   // gamma says what each market is in sportsMarketType (event of 8 Nov, R6 FaZe-Falcons:
   // moneyline = match winner, child_moneyline = one map's winner, totals, map_handicap).
@@ -312,7 +385,11 @@
       const dup = S.pmMarkets.map(m => m.norm.key).filter((k, i, a) => a.indexOf(k) !== i);
       if (dup.length) console.warn(TAG, 'markets sharing a key (the last one wins in the board):', dup, S.pmMarkets.map(m => `${m.title} → ${m.norm.key}`));
       S.gammaEventId = ev.id; onGamma(ev);
-      const gsid = ev.eventMetadata && ev.eventMetadata.gridSeriesId; if (gsid) setSeries(String(gsid)); else pushLive('no GRID series linked to this event (no series-state / widgets available)', 'info');
+      // A series chosen by hand for this event wins (the person chose it); else the event's own.
+      const gsid = ev.eventMetadata && ev.eventMetadata.gridSeriesId; const mine = manualFor(slug);
+      if (mine) { setSeries(mine); pushLive(`GRID series ${mine} — set by you for this event${gsid && String(gsid) !== mine ? ` (Polymarket links ${gsid})` : ''}`, 'info'); }
+      else if (gsid) setSeries(String(gsid));
+      else pushLive('no GRID series linked to this event — if you know it (the Dibu Scraper / Dibu Poly show it from betboom), set it: Tampermonkey menu > Set GRID series id, or Ctrl+Shift+G', 'info');
       connectClob();
     } catch (e) { console.warn(TAG, 'market load failed', e); }
   }
@@ -1291,6 +1368,6 @@
     } catch {}
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onReady); else onReady();
-  W.__pmR6 = { state: S, export: buildExport };
-  console.log(TAG, 'v0.11.0 installed (Ctrl+Shift+R toggles)');
+  W.__pmR6 = { state: S, export: buildExport, setSeries: setManualSeries, clearSeries: clearManualSeries };
+  console.log(TAG, 'v0.12.0 installed (Ctrl+Shift+R toggles · Ctrl+Shift+G sets a GRID series id)');
 })();
