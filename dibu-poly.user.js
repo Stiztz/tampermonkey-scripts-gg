@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DibuPoly
 // @namespace    DibuVerse
-// @version      0.13.1
+// @version      0.13.2
 // @description  Polymarket esports scoreboard: real-time score and odds, GRID's live score and players, the veto, the live log and the stream
 // @author       Dibujito
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%A6%AD%3C/text%3E%3C/svg%3E
@@ -58,6 +58,37 @@
       };
       Relay.prototype = FrameWS.prototype; ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach((k) => { Relay[k] = FrameWS[k]; });
       W.WebSocket = Relay;
+      // Weapons: GRID sends no loadout in the data feed, but the game-overview widget draws each
+      // player's current weapon as an icon whose file name is the weapon. We read that name from
+      // this frame's own DOM and pass just the text to the match page (no images for now).
+      if (/[?&]type=game-overview\b/.test(location.search)) {
+        const WEAP = new Set(['classic','shorty','frenzy','ghost','sheriff','stinger','spectre','bucky','judge','bulldog','guardian','phantom','vandal','marshal','outlaw','operator','ares','odin','melee','knife','deagle','glock','usp','p250','fiveseven','tec9','cz75a','p2000','elite','revolver','mac10','mp9','mp7','mp5sd','ump45','p90','bizon','nova','xm1014','sawedoff','mag7','m249','negev','galilar','famas','ak47','m4a4','m4a1','aug','sg556','ssg08','awp','g3sg1','scar20','taser']);
+        const stemOf = (src) => (String(src || '').split('?')[0].split('/').pop() || '').replace(/\.\w+$/, '').toLowerCase();
+        const allRoots = () => { const out = []; (function walk(n) { try { n.querySelectorAll('*').forEach((el) => { if (el.shadowRoot) { out.push(el.shadowRoot); walk(el.shadowRoot); } }); } catch { /* detached */ } })(document); return out; };
+        let dumped = false;
+        setInterval(() => {
+          try {
+            const map = {}, dbg = [];
+            for (const root of allRoots()) {
+              for (const im of root.querySelectorAll('img')) {
+                const src = im.currentSrc || im.src || ''; const stem = stemOf(src);
+                if (!(/\/weapons?\//i.test(src) || WEAP.has(stem))) continue;
+                let row = im;
+                for (let i = 0; i < 8 && row; i++) {
+                  const t = (row.innerText || '').trim();
+                  const m = t.match(/^(\S+)\s+\d+\s*[\/|]\s*\d+\s*[\/|]\s*\d+/);
+                  if (m && t.length < 90) { map[m[1].toLowerCase()] = stem; dbg.push(m[1] + '=' + stem); break; }
+                  row = row.parentElement;
+                }
+              }
+            }
+            if (Object.keys(map).length) {
+              try { W.top.postMessage({ tag: 'pm-grid-loadout:v1', loadout: map }, '*'); } catch { /* top gone */ }
+              if (!dumped) { dumped = true; try { console.log('[DibuPoly] loadout read from game-overview:', dbg.join(', ')); } catch { /* no console */ } }
+            }
+          } catch { /* keep polling */ }
+        }, 800);
+      }
     }
     return;
   }
@@ -2048,8 +2079,8 @@
                 else if (flash) st = back.bb ? '<span class="dback bb" title="bought back">BUYBACK</span>' : '<span class="dback" title="respawned">BACK</span>';
                 else if (hp != null) st = `<span class="hpw"><span class="hp"><i style="width:${hp}%;background:${hp > 50 ? '#3fb950' : hp > 20 ? '#d29922' : '#ff7b72'}"></i></span><span class="hpn">${hp}</span></span>`;
                 else st = rs.known ? '<span class="dpill" title="alive"></span>' : '';
-                dTable += `<div class="drow${dead ? ' dead' : ''}${flash}">${head}<span class="dk">${kdaHtml((p.dataPoints || []).find(d => d.label === 'K/D/A')?.value)}</span><span class="dcw">${killCards(rk)}</span><span class="dst">${st}</span></div>`;
-              } else { const items = (p.items || []).map(i => i.label).filter(Boolean).join(', '); dTable += `<div class="drow${dead ? ' dead' : ''}">${head}<span class="dlo" title="${esc(items)}">${esc(items)}</span></div>`; }
+                dTable += `<div class="drow${dead ? ' dead' : ''}${flash}">${head}<span class="dk">${kdaHtml((p.dataPoints || []).find(d => d.label === 'K/D/A')?.value)}</span>${weaponOf(p.name) ? '<span class="dwp" style="margin-left:6px;opacity:.7;font-size:11px" title="weapon from GRID buy phase (~8-11s delayed)">' + esc(weaponOf(p.name)) + '</span>' : ''}<span class="dcw">${killCards(rk)}</span><span class="dst">${st}</span></div>`;
+              } else { const items = (p.items || []).map(i => i.label).filter(Boolean).join(', ') || weaponOf(p.name) || ''; dTable += `<div class="drow${dead ? ' dead' : ''}">${head}<span class="dlo" title="${esc(items)}">${esc(items)}</span></div>`; }
             }
             dTable += '</div>';
           }
@@ -2387,6 +2418,19 @@
     if (!fromOwnFrame(ev)) return;
     gridIn(d.data, d.url);
   });
+  // Weapon names relayed from the game-overview frame (plain text; see the frame block at the top).
+  let loadoutMap = {}, loadoutT = 0;
+  W.addEventListener('message', (ev) => {
+    const d = ev.data; if (!d || d.tag !== 'pm-grid-loadout:v1' || !d.loadout || !M.slug) return;
+    if (!fromOwnFrame(ev)) return;
+    loadoutMap = d.loadout; loadoutT = now();
+  });
+  const WEAP_LABEL = { usp: 'USP-S', ak47: 'AK-47', m4a4: 'M4A4', m4a1: 'M4A1-S', awp: 'AWP', ssg08: 'SSG 08', cz75a: 'CZ75', fiveseven: 'Five-SeveN', tec9: 'Tec-9', mac10: 'MAC-10', mp5sd: 'MP5-SD', ump45: 'UMP-45', xm1014: 'XM1014', sawedoff: 'Sawed-Off', galilar: 'Galil AR', sg556: 'SG 553', g3sg1: 'G3SG1', scar20: 'SCAR-20', deagle: 'Desert Eagle', elite: 'Dual Berettas', revolver: 'R8 Revolver', taser: 'Zeus' };
+  function weaponOf(name) {
+    if (!name || !loadoutT || now() - loadoutT > 60000) return '';
+    const stem = loadoutMap[String(name).toLowerCase()]; if (!stem) return '';
+    return WEAP_LABEL[stem] || (stem.charAt(0).toUpperCase() + stem.slice(1));
+  }
   // The page's own real-time score requests (the engine keeps only this event's series).
   (function hookFetch() {
     const orig = W.fetch;
